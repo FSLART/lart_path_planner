@@ -1,0 +1,10 @@
+path_planner_node:
+  ros__parameters:
+    max_cone_distance: 20.0
+    max_midpoint_step: 6.0
+    max_first_step: 10.0
+    track_half_width: 1.5
+    single_side_fallback: true
+    max_lat_accel: 3.0
+    max_velocity: 5.0
+    min_velocity: 1.0

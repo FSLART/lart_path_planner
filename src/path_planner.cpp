@@ -10,7 +10,8 @@
 
 namespace lart_path_planner {
 
-PathPlannerNode::PathPlannerNode() : Node("my_node") {
+/** Constructor */
+PathPlannerNode::PathPlannerNode() : Node("path_planner_node") {
     this->declare_parameter<double>("max_cone_distance", 20.0);
     this->declare_parameter<double>("max_midpoint_step", 6.0);
     this->declare_parameter<double>("max_first_step", 10.0);
@@ -21,7 +22,7 @@ PathPlannerNode::PathPlannerNode() : Node("my_node") {
     this->declare_parameter<double>("min_velocity", 1.0);
 
     cone_sub_ = this->create_subscription<lart_msgs::msg::ConeArray>(
-        "/mapping/cones", 10,
+        "/mapping/cones", 10, //simulation:/mapping/cones bags:/slam/map
         std::bind(&PathPlannerNode::cone_callback, this, std::placeholders::_1));
 
     path_pub_ = this->create_publisher<lart_msgs::msg::PathArray>("/path", 10);
@@ -34,6 +35,7 @@ PathPlannerNode::PathPlannerNode() : Node("my_node") {
     pub_triangles_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/debug/delaunay/triangles", 10);
 }
 
+/** Callback for cone data */
 void PathPlannerNode::cone_callback(const lart_msgs::msg::ConeArray::SharedPtr msg) {
     if (msg->cones.empty()) {
         RCLCPP_WARN(this->get_logger(), "No cones received, skipping path planning.");
@@ -79,6 +81,7 @@ void PathPlannerNode::cone_callback(const lart_msgs::msg::ConeArray::SharedPtr m
     publish_path(path_raw, stamp);
 }
 
+/** Filter cones by distance from the car */
 std::vector<Vector2> PathPlannerNode::filter_by_distance(
     const std::vector<Vector2> &cones, double max_dist) const {
     std::vector<Vector2> out;
@@ -94,6 +97,7 @@ std::vector<Vector2> PathPlannerNode::filter_by_distance(
     return out;
 }
 
+/** Triangulates all cones, filters cross-track edges free of nearby cones, and orders gate midpoints. */
 std::vector<Vector2> PathPlannerNode::delaunay_midpoints(
     const std::vector<Vector2> &left_cones,
     const std::vector<Vector2> &right_cones,
@@ -125,6 +129,7 @@ std::vector<Vector2> PathPlannerNode::delaunay_midpoints(
         return {};
     }
 
+    // Identify triangles that straddle the left/right boundary and collect all edges
     std::vector<Triangle> straddling_triangles;
     std::set<Edge> all_edge_pairs;
 
@@ -140,6 +145,7 @@ std::vector<Vector2> PathPlannerNode::delaunay_midpoints(
         }
     }
 
+    // Identify gate edges and their midpoints, filtering out those that are blocked by nearby cones
     std::vector<Edge> gate_pairs;
     std::vector<Vector2> raw_midpoints;
     std::set<Edge> seen_gates;
@@ -191,6 +197,7 @@ std::vector<Vector2> PathPlannerNode::delaunay_midpoints(
     return ordered_midpoints;
 }
 
+/* Estimates a center line from the side with more visible cones by shifting inward along normals.*/
 std::vector<Vector2> PathPlannerNode::single_side_centre_line(
     const std::vector<Vector2> &left_cones,
     const std::vector<Vector2> &right_cones) const {
@@ -222,6 +229,7 @@ std::vector<Vector2> PathPlannerNode::single_side_centre_line(
     return centre;
 }
 
+/* Greedily orders points forward from the car while enforcing step limits and loop prevention.*/
 std::vector<Vector2> PathPlannerNode::order_points(const std::vector<Vector2> &points) const {
     const double max_step = this->get_parameter("max_midpoint_step").as_double();
     const double max_first_step = this->get_parameter("max_first_step").as_double();
@@ -248,6 +256,7 @@ std::vector<Vector2> PathPlannerNode::order_points(const std::vector<Vector2> &p
             if (d < 0.5 || d > step_limit) continue;
             if ((v * (1.0 / d)).dot(heading) <= 0.0) continue;
 
+            //  Prevent hairpin loops back onto already-traversed segments
             bool too_close_to_visited = false;
             for (const auto &q : visited) {
                 if ((remaining[i] - q).norm() < 1.5) {
@@ -271,6 +280,7 @@ std::vector<Vector2> PathPlannerNode::order_points(const std::vector<Vector2> &p
         ordered.push_back(nxt);
         current = nxt;
 
+        // Remove near-duplicate points within 0.5 m of the chosen waypoint
         remaining.erase(
             std::remove_if(remaining.begin(), remaining.end(),
                            [&nxt](const Vector2 &p) { return (p - nxt).norm() < 0.5; }),
@@ -280,6 +290,7 @@ std::vector<Vector2> PathPlannerNode::order_points(const std::vector<Vector2> &p
     return ordered;
 }
 
+/*  Parameterizes waypoints by chord length, fits X/Y cubic splines, and samples path geometry.*/
 std::vector<PathSample> PathPlannerNode::generate_spline_path(
     const std::vector<Vector2> &pts) const {
     if (pts.size() < 2) return {};
@@ -326,6 +337,7 @@ std::vector<PathSample> PathPlannerNode::generate_spline_path(
     return samples;
 }
 
+/*  Performs an O(N^2) orientation test across all non-adjacent segment pairs to detect self-intersections.*/
 bool PathPlannerNode::verify_path(const std::vector<PathSample> &path) const {
     if (path.size() < 4) return false;
     const size_t n = path.size();
@@ -348,6 +360,7 @@ bool PathPlannerNode::verify_path(const std::vector<PathSample> &path) const {
     return false;
 }
 
+/*  Calculates the target speed using v = sqrt(a_lat_max / |curvature|), clamped to [min_velocity, max_velocity].*/
 double PathPlannerNode::calculate_target_velocity(double curvature) const {
     const double a_max = this->get_parameter("max_lat_accel").as_double();
     const double v_max = this->get_parameter("max_velocity").as_double();
@@ -357,6 +370,7 @@ double PathPlannerNode::calculate_target_velocity(double curvature) const {
     return std::clamp(std::sqrt(a_max / kappa), v_min, v_max);
 }
 
+/*  Populates and publishes the control PathArray and RViz nav_msgs::msg::Path messages.*/
 void PathPlannerNode::publish_path(
     const std::vector<PathSample> &path_raw, const rclcpp::Time &stamp) {
     lart_msgs::msg::PathArray path_msg;
@@ -388,6 +402,7 @@ void PathPlannerNode::publish_path(
     path_rviz_pub_->publish(rviz_msg);
 }
 
+/** Creates a visualization marker with the specified properties. */
 visualization_msgs::msg::Marker PathPlannerNode::make_marker(
     const rclcpp::Time &stamp, const std::string &ns, int id, int32_t type) const {
     visualization_msgs::msg::Marker m;
@@ -402,6 +417,7 @@ visualization_msgs::msg::Marker PathPlannerNode::make_marker(
     return m;
 }
 
+/** Creates a visualization marker to clear all markers. */
 visualization_msgs::msg::Marker PathPlannerNode::clear_marker() const {
     visualization_msgs::msg::Marker m;
     m.header.frame_id = CAR_FRAME;
@@ -409,6 +425,7 @@ visualization_msgs::msg::Marker PathPlannerNode::clear_marker() const {
     return m;
 }
 
+/** Creates a ROS ColorRGBA message from float color components. */
 geometry_msgs::msg::Point PathPlannerNode::to_point(const Vector2 &v) {
     geometry_msgs::msg::Point p;
     p.x = v.x;
@@ -417,6 +434,7 @@ geometry_msgs::msg::Point PathPlannerNode::to_point(const Vector2 &v) {
     return p;
 }
 
+/** Creates a ROS ColorRGBA message from float color components. */
 std_msgs::msg::ColorRGBA PathPlannerNode::to_color(float r, float g, float b, float a) {
     std_msgs::msg::ColorRGBA c;
     c.r = r;
@@ -426,6 +444,7 @@ std_msgs::msg::ColorRGBA PathPlannerNode::to_color(float r, float g, float b, fl
     return c;
 }
 
+/** Publishes all Delaunay edges as a visualization marker. */
 void PathPlannerNode::publish_all_edges(
     const std::set<Edge> &edges,
     const std::vector<Vector2> &cones,
@@ -442,6 +461,7 @@ void PathPlannerNode::publish_all_edges(
     pub_edges_->publish(arr);
 }
 
+/** Publishes all Delaunay triangles as a visualization marker. */
 void PathPlannerNode::publish_triangles(
     const std::vector<Triangle> &tris,
     const std::vector<Vector2> &cones,
@@ -461,6 +481,7 @@ void PathPlannerNode::publish_triangles(
     pub_triangles_->publish(arr);
 }
 
+/** Publishes all identified gates as a visualization marker. */
 void PathPlannerNode::publish_gates(
     const std::vector<Edge> &gates,
     const std::vector<Vector2> &cones,
@@ -477,6 +498,7 @@ void PathPlannerNode::publish_gates(
     pub_gates_->publish(arr);
 }
 
+/** Publishes all midpoints as a visualization marker. */
 void PathPlannerNode::publish_midpoints(
     const std::vector<Vector2> &midpoints, const rclcpp::Time &stamp) {
     visualization_msgs::msg::MarkerArray arr;
@@ -492,6 +514,7 @@ void PathPlannerNode::publish_midpoints(
     pub_midpts_->publish(arr);
 }
 
+/** Publishes all filtered cones as a visualization marker. */
 void PathPlannerNode::publish_filtered_cones(
     const std::set<size_t> &valid_indices,
     const std::vector<int> &labels,
