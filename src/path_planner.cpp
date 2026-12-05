@@ -12,6 +12,8 @@ namespace lart_path_planner {
 
 /** Constructor */
 PathPlannerNode::PathPlannerNode() : Node("path_planner_node") {
+
+    //Local map parameters Lap 1
     this->declare_parameter<double>("max_cone_distance", 20.0);
     this->declare_parameter<double>("max_midpoint_step", 6.0);
     this->declare_parameter<double>("max_first_step", 10.0);
@@ -21,12 +23,39 @@ PathPlannerNode::PathPlannerNode() : Node("path_planner_node") {
     this->declare_parameter<double>("max_velocity", 5.0);
     this->declare_parameter<double>("min_velocity", 1.0);
 
+    //Global map parameters Lap 2+
+    this->declare_parameter<bool>("enable_global_path", true);
+    this->declare_parameter<double>("fsl_max_lat_accel", 6.0);
+    this->declare_parameter<double>("fsl_max_velocity", 9.0);
+    this->declare_parameter<double>("max_long_accel", 4.0);
+    this->declare_parameter<double>("max_long_decel", 6.0);
+    this->declare_parameter<double>("global_sample_step", 0.15);
+    this->declare_parameter<int>("global_smoothing_passes", 3);
+
+    //Debugging parameters
+    this->declare_parameter<bool>("publish_debug_markers", true);
+
     cone_sub_ = this->create_subscription<lart_msgs::msg::ConeArray>(
-        "/mapping/cones", 10, //simulation:/mapping/cones bags:/slam/map
+        "/slam/map", 10,
         std::bind(&PathPlannerNode::cone_callback, this, std::placeholders::_1));
 
+    global_cone_sub_ = this->create_subscription<lart_msgs::msg::ConeArray>(
+        "/slam/cones", 10, //simulation:/mapping/global_cones bags:/slam/global_map
+        std::bind(&PathPlannerNode::global_cone_callback, this, std::placeholders::_1));
+    
+    slam_pose_sub_ = this->create_subscription<geometry_msgs::msg::PoseStamped>(
+        "/slam/pose", 10,
+        std::bind(&PathPlannerNode::slam_pose_callback, this, std::placeholders::_1));
+
+    slam_stats_sub_ = this->create_subscription<lart_msgs::msg::SlamStats>(
+        "/slam/stats", 10,
+        std::bind(&PathPlannerNode::slam_stats_callback, this, std::placeholders::_1));
+        
+    //Publishers
     path_pub_ = this->create_publisher<lart_msgs::msg::PathArray>("/path", 10);
+    final_path_pub_ = this->create_publisher<lart_msgs::msg::PathArray>("/final_path", 10);
     path_rviz_pub_ = this->create_publisher<nav_msgs::msg::Path>("/full_planner/path/markers", 10);
+    global_path_rviz_pub_ = this->create_publisher<nav_msgs::msg::Path>("/global_path/markers", 10);
 
     pub_edges_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/debug/delaunay/all_edges", 10);
     pub_gates_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/debug/delaunay/gates", 10);
@@ -35,8 +64,12 @@ PathPlannerNode::PathPlannerNode() : Node("path_planner_node") {
     pub_triangles_ = this->create_publisher<visualization_msgs::msg::MarkerArray>("/debug/delaunay/triangles", 10);
 }
 
-/** Callback for cone data */
+/** Callback function for handling local cone messages. */
 void PathPlannerNode::cone_callback(const lart_msgs::msg::ConeArray::SharedPtr msg) {
+    if (global_path_ready_) {
+        return;
+    }
+
     if (msg->cones.empty()) {
         RCLCPP_WARN(this->get_logger(), "No cones received, skipping path planning.");
         return;
@@ -55,7 +88,9 @@ void PathPlannerNode::cone_callback(const lart_msgs::msg::ConeArray::SharedPtr m
     const auto left = filter_by_distance(cones_by_type[ConeTypes::LEFT], max_dist);
     const auto right = filter_by_distance(cones_by_type[ConeTypes::RIGHT], max_dist);
 
-    auto centre_points = delaunay_midpoints(left, right, stamp);
+    const auto raw_midpoints = delaunay_midpoints(left, right, stamp, true);
+    auto centre_points = order_points(raw_midpoints, CAR_POS, CAR_DIR, false);  
+    publish_midpoints(centre_points, stamp);
 
     const bool use_fallback = this->get_parameter("single_side_fallback").as_bool();
     if (centre_points.size() < 2 && use_fallback) {
@@ -68,7 +103,7 @@ void PathPlannerNode::cone_callback(const lart_msgs::msg::ConeArray::SharedPtr m
         return;
     }
 
-    const auto path_raw = generate_spline_path(centre_points);
+    const auto path_raw = generate_open_spline_path(centre_points);
     if (path_raw.empty()) {
         return;
     }
@@ -78,7 +113,123 @@ void PathPlannerNode::cone_callback(const lart_msgs::msg::ConeArray::SharedPtr m
         return;
     }
 
-    publish_path(path_raw, stamp);
+    publish_local_path(path_raw, stamp);
+}
+
+/** Callback function for handling global cone messages. */
+void PathPlannerNode::global_cone_callback(const lart_msgs::msg::ConeArray::SharedPtr msg) {
+    if (!global_path_ready_) {
+        latest_global_cones_ = msg;
+    }
+}
+
+void PathPlannerNode::slam_pose_callback(const geometry_msgs::msg::PoseStamped::SharedPtr msg) {
+    latest_slam_pose_ = *msg;
+}
+
+void PathPlannerNode::slam_stats_callback(const lart_msgs::msg::SlamStats::SharedPtr msg) {
+    if (!this->get_parameter("enable_global_path").as_bool()) {
+        return;
+    }
+
+    if (msg->lap_count >= 1 && !global_path_ready_) {
+        if (build_global_path()) {
+            global_path_ready_ = true;
+            RCLCPP_INFO(
+                this->get_logger(),
+                "Lap %u completed: global closed-loop path generated (%zu points).",
+                msg->lap_count, cached_final_path_->points.size());
+        }
+    }
+
+    if (global_path_ready_ && cached_final_path_.has_value()) {
+        const auto now = this->now();
+        cached_final_path_->header.stamp = now;
+        final_path_pub_->publish(*cached_final_path_);
+
+        if (cached_global_rviz_path_.has_value()) {
+            cached_global_rviz_path_->header.stamp = now;
+            global_path_rviz_pub_->publish(*cached_global_rviz_path_);
+        }
+    }
+}
+
+bool PathPlannerNode::build_global_path() {
+    if (!latest_global_cones_ || latest_global_cones_->cones.empty()) {
+        RCLCPP_WARN_THROTTLE(
+            this->get_logger(), *this->get_clock(), 2000,
+            "Waiting for global SLAM cones to build global path...");
+        return false;
+    }
+
+    if (!latest_slam_pose_.has_value()) {
+        RCLCPP_WARN_THROTTLE(
+            this->get_logger(), *this->get_clock(), 2000,
+            "Waiting for SLAM pose to anchor global path ordering...");
+        return false;
+    }
+
+    std::array<std::vector<Vector2>, 5> cones_by_type;
+    for (const auto &cone : latest_global_cones_->cones) {
+        const int type = static_cast<int>(cone.class_type.data);
+        if (type >= 0 && type < 5) {
+            cones_by_type[type].push_back({cone.position.x, cone.position.y});
+        }
+    }
+
+    const auto stamp = this->now();
+    const auto raw_midpoints = delaunay_midpoints(
+        cones_by_type[ConeTypes::LEFT], cones_by_type[ConeTypes::RIGHT], stamp, false);
+
+    // Anchor ordering at the car's current position and heading in `map` frame
+    const auto &pose = latest_slam_pose_->pose;
+    const Vector2 start_pos{pose.position.x, pose.position.y};
+    const double yaw = std::atan2(
+        2.0 * (pose.orientation.w * pose.orientation.z + pose.orientation.x * pose.orientation.y),
+        1.0 - 2.0 * (pose.orientation.y * pose.orientation.y + pose.orientation.z * pose.orientation.z));
+    const Vector2 start_dir{std::cos(yaw), std::sin(yaw)};
+
+    const auto ordered_loop = order_points(raw_midpoints, start_pos, start_dir, true);
+    if (ordered_loop.size() < 4) {
+        RCLCPP_WARN(
+            this->get_logger(),
+            "Global path generation failed: only %zu ordered gates found.", ordered_loop.size());
+        return false;
+    }
+
+    const auto global_samples = generate_closed_global_path(ordered_loop);
+    if (global_samples.empty()) {
+        return false;
+    }
+
+    lart_msgs::msg::PathArray final_msg;
+    final_msg.header.stamp = stamp;
+    final_msg.header.frame_id = MAP_FRAME;
+
+    nav_msgs::msg::Path rviz_msg;
+    rviz_msg.header = final_msg.header;
+
+    for (const auto &s : global_samples) {
+        lart_msgs::msg::PathPoint p;
+        p.distance = static_cast<float>(s.distance);
+        p.x = static_cast<float>(s.x);
+        p.y = static_cast<float>(s.y);
+        p.curvature = static_cast<float>(s.curvature);
+        p.velocity = static_cast<float>(s.velocity);
+        final_msg.points.push_back(p);
+
+        geometry_msgs::msg::PoseStamped ps;
+        ps.header = final_msg.header;
+        ps.pose.position.x = s.x;
+        ps.pose.position.y = s.y;
+        ps.pose.orientation.z = std::sin(s.yaw * 0.5);
+        ps.pose.orientation.w = std::cos(s.yaw * 0.5);
+        rviz_msg.poses.push_back(ps);
+    }
+
+    cached_final_path_ = final_msg;
+    cached_global_rviz_path_ = rviz_msg;
+    return true;
 }
 
 /** Filter cones by distance from the car */
@@ -101,12 +252,9 @@ std::vector<Vector2> PathPlannerNode::filter_by_distance(
 std::vector<Vector2> PathPlannerNode::delaunay_midpoints(
     const std::vector<Vector2> &left_cones,
     const std::vector<Vector2> &right_cones,
-    const rclcpp::Time &stamp) {
+    const rclcpp::Time &stamp,
+    bool publish_debug) {
     if (left_cones.size() < 2 || right_cones.size() < 2) {
-        RCLCPP_WARN(
-            this->get_logger(),
-            "Delaunay: not enough cones (left=%zu, right=%zu)",
-            left_cones.size(), right_cones.size());
         return {};
     }
 
@@ -181,20 +329,14 @@ std::vector<Vector2> PathPlannerNode::delaunay_midpoints(
         }
     }
 
-    const auto ordered_midpoints = order_points(raw_midpoints);
+    if (publish_debug) {
+        publish_all_edges(all_edge_pairs, all_cones, stamp);
+        publish_triangles(straddling_triangles, all_cones, stamp);
+        publish_gates(gate_pairs, all_cones, stamp);
+        publish_filtered_cones(valid_indices, labels, all_cones, stamp);
+    }
 
-    publish_all_edges(all_edge_pairs, all_cones, stamp);
-    publish_triangles(straddling_triangles, all_cones, stamp);
-    publish_gates(gate_pairs, all_cones, stamp);
-    publish_midpoints(ordered_midpoints, stamp);
-    publish_filtered_cones(valid_indices, labels, all_cones, stamp);
-
-    RCLCPP_INFO(
-        this->get_logger(),
-        "Delaunay: %zu corridor triangles, %zu gates, %zu ordered midpoints",
-        straddling_triangles.size(), gate_pairs.size(), ordered_midpoints.size());
-
-    return ordered_midpoints;
+    return raw_midpoints;
 }
 
 /* Estimates a center line from the side with more visible cones by shifting inward along normals.*/
@@ -206,7 +348,7 @@ std::vector<Vector2> PathPlannerNode::single_side_centre_line(
     const auto &boundary = use_left ? left_cones : right_cones;
     const double to_centre_sign = use_left ? -1.0 : 1.0;
 
-    const auto pts = order_points(boundary);
+    const auto pts = order_points(boundary, CAR_POS, CAR_DIR, false);
     const size_t n = pts.size();
     if (n < 2) return {};
 
@@ -230,21 +372,28 @@ std::vector<Vector2> PathPlannerNode::single_side_centre_line(
 }
 
 /* Greedily orders points forward from the car while enforcing step limits and loop prevention.*/
-std::vector<Vector2> PathPlannerNode::order_points(const std::vector<Vector2> &points) const {
+std::vector<Vector2> PathPlannerNode::order_points(
+    const std::vector<Vector2> &points,
+    const Vector2 &start_pos,
+    const Vector2 &start_dir,
+    bool is_global_loop) const {
     const double max_step = this->get_parameter("max_midpoint_step").as_double();
     const double max_first_step = this->get_parameter("max_first_step").as_double();
 
     std::vector<Vector2> remaining = points;
     std::vector<Vector2> ordered;
-    Vector2 current = CAR_POS;
-    Vector2 heading = CAR_DIR;
+    Vector2 current = start_pos;
+    Vector2 heading = start_dir;
 
     while (!remaining.empty()) {
         const double step_limit = ordered.empty() ? max_first_step : max_step;
 
-        std::vector<Vector2> visited = {CAR_POS};
+        std::vector<Vector2> visited = {start_pos};
         if (ordered.size() > 1) {
-            visited.insert(visited.end(), ordered.begin(), ordered.end() - 1);
+            const size_t skip_head = (is_global_loop && ordered.size() > 6) ? 2 : 0;
+            if (skip_head < ordered.size() - 1) {
+                visited.insert(visited.end(), ordered.begin() + skip_head, ordered.end() - 1);
+            }
         }
 
         int best_i = -1;
@@ -291,7 +440,7 @@ std::vector<Vector2> PathPlannerNode::order_points(const std::vector<Vector2> &p
 }
 
 /*  Parameterizes waypoints by chord length, fits X/Y cubic splines, and samples path geometry.*/
-std::vector<PathSample> PathPlannerNode::generate_spline_path(
+std::vector<PathSample> PathPlannerNode::generate_open_spline_path(
     const std::vector<Vector2> &pts) const {
     if (pts.size() < 2) return {};
 
@@ -330,11 +479,73 @@ std::vector<PathSample> PathPlannerNode::generate_spline_path(
         double denom = std::pow(dx * dx + dy * dy, 1.5);
         if (denom == 0.0) denom = 1e-6;
         const double curvature = (dx * ddy - dy * ddx) / denom;
+        const double velocity = calculate_local_velocity(curvature);
 
-        samples.push_back({cum_dist, x, y, curvature, yaw});
+        samples.push_back({cum_dist, x, y, curvature, yaw, velocity});
     }
 
     return samples;
+}
+
+std::vector<PathSample> PathPlannerNode::generate_closed_global_path(
+    const std::vector<Vector2> &pts) const {
+    if (pts.size() < 4) return {};
+
+    const int smooth_passes = this->get_parameter("global_smoothing_passes").as_int();
+    const auto smoothed = smooth_closed_waypoints(pts, smooth_passes, 0.25);
+
+    const size_t n = smoothed.size();
+    std::vector<double> knots(n + 1, 0.0);
+    std::vector<double> xs(n), ys(n);
+
+    for (size_t i = 0; i < n; ++i) {
+        xs[i] = smoothed[i].x;
+        ys[i] = smoothed[i].y;
+        const size_t next = (i + 1) % n;
+        knots[i + 1] = knots[i] + std::max((smoothed[next] - smoothed[i]).norm(), 1e-4);
+    }
+
+    PeriodicCubicSpline spline_x, spline_y;
+    spline_x.fit(knots, xs);
+    spline_y.fit(knots, ys);
+
+    // Dense evaluation over [0, total_t] inclusive so arc-length resampling can interpolate the closing segment
+    const size_t dense_count = std::max<size_t>(n * 25, 500);
+    const double total_t = knots.back();
+
+    std::vector<PathSample> dense_loop;
+    dense_loop.reserve(dense_count + 1);
+    double cum_dist = 0.0;
+
+    for (size_t i = 0; i <= dense_count; ++i) {
+        const double t = total_t * static_cast<double>(i) / static_cast<double>(dense_count);
+        double x, dx, ddx, y, dy, ddy;
+        spline_x.eval(t, x, dx, ddx);
+        spline_y.eval(t, y, dy, ddy);
+
+        if (i > 0) {
+            cum_dist += std::hypot(x - dense_loop.back().x, y - dense_loop.back().y);
+        }
+
+        const double yaw = std::atan2(dy, dx);
+        double denom = std::pow(dx * dx + dy * dy, 1.5);
+        if (denom == 0.0) denom = 1e-6;
+        const double curvature = (dx * ddy - dy * ddx) / denom;
+
+        dense_loop.push_back({cum_dist, x, y, curvature, yaw, 0.0});
+    }
+
+    const double sample_step = this->get_parameter("global_sample_step").as_double();
+    auto uniform_loop = resample_closed_arc_length(dense_loop, sample_step);
+
+    const double v_min = this->get_parameter("min_velocity").as_double();
+    const double v_max = this->get_parameter("fsl_max_velocity").as_double();
+    const double a_lat_max = this->get_parameter("fsl_max_lat_accel").as_double();
+    const double a_accel = this->get_parameter("max_long_accel").as_double();
+    const double a_decel = this->get_parameter("max_long_decel").as_double();
+
+    compute_closed_velocity_profile(uniform_loop, v_min, v_max, a_lat_max, a_accel, a_decel);
+    return uniform_loop;
 }
 
 /*  Performs an O(N^2) orientation test across all non-adjacent segment pairs to detect self-intersections.*/
@@ -361,7 +572,7 @@ bool PathPlannerNode::verify_path(const std::vector<PathSample> &path) const {
 }
 
 /*  Calculates the target speed using v = sqrt(a_lat_max / |curvature|), clamped to [min_velocity, max_velocity].*/
-double PathPlannerNode::calculate_target_velocity(double curvature) const {
+double PathPlannerNode::calculate_local_velocity(double curvature) const {
     const double a_max = this->get_parameter("max_lat_accel").as_double();
     const double v_max = this->get_parameter("max_velocity").as_double();
     const double v_min = this->get_parameter("min_velocity").as_double();
@@ -371,7 +582,7 @@ double PathPlannerNode::calculate_target_velocity(double curvature) const {
 }
 
 /*  Populates and publishes the control PathArray and RViz nav_msgs::msg::Path messages.*/
-void PathPlannerNode::publish_path(
+void PathPlannerNode::publish_local_path(
     const std::vector<PathSample> &path_raw, const rclcpp::Time &stamp) {
     lart_msgs::msg::PathArray path_msg;
     path_msg.header.stamp = stamp;
@@ -386,7 +597,7 @@ void PathPlannerNode::publish_path(
         p.x = static_cast<float>(s.x);
         p.y = static_cast<float>(s.y);
         p.curvature = static_cast<float>(s.curvature);
-        p.velocity = static_cast<float>(calculate_target_velocity(s.curvature));
+        p.velocity = static_cast<float>(s.velocity);
         path_msg.points.push_back(p);
 
         geometry_msgs::msg::PoseStamped pose;

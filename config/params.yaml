@@ -1,5 +1,6 @@
 path_planner_node:
   ros__parameters:
+    #Local path planner parameters
     max_cone_distance: 20.0
     max_midpoint_step: 6.0
     max_first_step: 10.0
@@ -8,3 +9,12 @@ path_planner_node:
     max_lat_accel: 3.0
     max_velocity: 5.0
     min_velocity: 1.0
+
+    #Global path planner parameters
+    enable_global_path: true
+    max_lat_accel: 6.0
+    max_velocity: 9.0
+    max_long_accel: 4.0
+    max_long_decel: 6.0
+    global_sample_step: 0.15
+    global_smoothing_passes: 3
